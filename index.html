@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Instant Slice Chopper</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+    <style>
+        body { background: #050505; color: #00ffcc; font-family: 'Courier New', monospace; margin: 20px; overflow: hidden; }
+        .toolbar { display: flex; gap: 15px; margin-bottom: 10px; background: #111; padding: 12px; border: 1px solid #333; align-items: center; border-radius: 4px; }
+        #canvas-container { background: #000; border: 1px solid #222; position: relative; }
+        canvas { display: block; cursor: crosshair; }
+        button { padding: 8px 16px; background: #222; color: #00ffcc; border: 1px solid #00ffcc; cursor: pointer; text-transform: uppercase; font-size: 11px; }
+        button.active { background: #ff3366; color: #fff; border-color: #ff3366; }
+        button:hover { filter: brightness(1.2); }
+        .kb-info { font-size: 10px; color: #666; margin-top: 8px; }
+    </style>
+</head>
+<body>
+
+    <div class="toolbar">
+        <button onclick="document.getElementById('fileInput').click()">Load Wave</button>
+        <button id="instantToggle" onclick="toggleInstantExport()">Instant Export: OFF</button>
+        <button onclick="markers = [0, audioBuffer.length]; draw();">Reset Chops</button>
+        <button onclick="exportAll()" style="margin-left:auto; border-color: #aaa; color: #aaa;">Export ZIP (All)</button>
+        <input type="file" id="fileInput" accept="audio/wav" style="display:none" onchange="handleFile(this.files[0])">
+    </div>
+
+    <div id="canvas-container">
+        <canvas id="wavCanvas"></canvas>
+    </div>
+
+    <div class="kb-info">
+        ARROWS: [UP/DOWN] Zoom • [LEFT/RIGHT] Pan | MOUSE: [CLICK] Add/Remove Chop | [ALT+CLICK] Preview & Export
+    </div>
+
+<script>
+let audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+let audioBuffer = null, markers = [], zoom = 1, offset = 0, mouseX = 0;
+let currentSource = null, playheadPos = -1, instantExport = false;
+
+const canvas = document.getElementById('wavCanvas');
+const ctx = canvas.getContext('2d');
+canvas.width = window.innerWidth - 40;
+canvas.height = 450;
+
+function toggleInstantExport() {
+    instantExport = !instantExport;
+    const btn = document.getElementById('instantToggle');
+    btn.innerText = `Instant Export: ${instantExport ? 'ON' : 'OFF'}`;
+    btn.classList.toggle('active', instantExport);
+}
+
+async function handleFile(file) {
+    const arrayBuffer = await file.arrayBuffer();
+    audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
+    markers = [0, audioBuffer.length];
+    zoom = audioBuffer.length / canvas.width;
+    offset = 0;
+    draw();
+}
+
+function draw() {
+    if (!audioBuffer) return;
+    const data = audioBuffer.getChannelData(0);
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const mid = canvas.height / 2;
+    ctx.fillStyle = '#00ffcc';
+
+    for (let x = 0; x < canvas.width; x++) {
+        let start = Math.floor(offset + (x * zoom));
+        let end = Math.floor(offset + ((x + 1) * zoom));
+        if (start >= data.length) break;
+
+        let min = 0, max = 0;
+        for (let i = start; i < end; i++) {
+            if (data[i] < min) min = data[i];
+            if (data[i] > max) max = data[i];
+        }
+        ctx.fillRect(x, mid + (min * mid), 1, Math.max(1, (max - min) * mid));
+    }
+
+    // Marker Rendering
+    markers.forEach(m => {
+        const x = (m - offset) / zoom;
+        if (x >= 0 && x <= canvas.width) {
+            ctx.fillStyle = '#ff3366';
+            ctx.fillRect(x, 0, 2, canvas.height);
+        }
+    });
+
+    // Playhead Rendering
+    if (playheadPos >= 0) {
+        const px = (playheadPos - offset) / zoom;
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(px, 0, 2, canvas.height);
+    }
+}
+
+function animatePlayhead(startSample, endSample) {
+    const startTime = audioCtx.currentTime;
+    const duration = (endSample - startSample) / audioBuffer.sampleRate;
+    
+    function update() {
+        const elapsed = audioCtx.currentTime - startTime;
+        if (elapsed < duration && currentSource) {
+            playheadPos = startSample + (elapsed * audioBuffer.sampleRate);
+            draw();
+            requestAnimationFrame(update);
+        } else {
+            playheadPos = -1;
+            draw();
+        }
+    }
+    update();
+}
+
+canvas.addEventListener('mousemove', e => mouseX = e.offsetX);
+
+window.addEventListener('keydown', e => {
+    if (!audioBuffer) return;
+    const focalPoint = offset + (mouseX * zoom);
+    const panStep = (canvas.width * zoom) * 0.1;
+
+    if (e.key === "ArrowUp") zoom *= 0.8;
+    if (e.key === "ArrowDown") zoom *= 1.25;
+    if (e.key === "ArrowLeft") offset -= panStep;
+    if (e.key === "ArrowRight") offset += panStep;
+
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        offset = focalPoint - (mouseX * zoom);
+    }
+    offset = Math.max(0, Math.min(offset, audioBuffer.length - (canvas.width * zoom)));
+    draw();
+});
+
+canvas.addEventListener('click', e => {
+    if (!audioBuffer) return;
+    const s = Math.floor(offset + (mouseX * zoom));
+
+    if (e.altKey || instantExport) {
+        // MONO TRIGGER & INSTANT EXPORT
+        if (currentSource) currentSource.stop();
+        let idx = markers.findIndex(m => m > s) - 1;
+        let start = markers[idx], end = markers[idx+1];
+        
+        const duration = (end - start) / audioBuffer.sampleRate;
+        currentSource = audioCtx.createBufferSource();
+        currentSource.buffer = audioBuffer;
+        currentSource.connect(audioCtx.destination);
+        currentSource.start(0, start / audioBuffer.sampleRate, duration);
+        
+        animatePlayhead(start, end);
+
+        if (instantExport) {
+            exportSingleSlice(start, end, `slice_${idx+1}`);
+        }
+    } else {
+        const snapped = findZeroCrossing(s);
+        const hit = markers.findIndex(m => Math.abs(m - snapped) < (zoom * 15));
+        if (hit > 0 && hit < markers.length - 1) markers.splice(hit, 1);
+        else markers.push(snapped);
+        markers.sort((a,b) => a-b);
+        draw();
+    }
+});
+
+function findZeroCrossing(sample) {
+    const data = audioBuffer.getChannelData(0);
+    for (let i = 0; i < 1000; i++) {
+        let s = sample - 500 + i;
+        if (s < 0 || s >= data.length - 1) continue;
+        if ((data[s] <= 0 && data[s+1] > 0)) return s;
+    }
+    return sample;
+}
+
+function exportSingleSlice(start, end, name) {
+    const len = end - start;
+    const b = audioCtx.createBuffer(1, len, audioBuffer.sampleRate);
+    b.copyToChannel(audioBuffer.getChannelData(0).subarray(start, end), 0);
+    const blob = bufferToWav(b);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${name}.wav`;
+    a.click();
+}
+
+async function exportAll() {
+    const zip = new JSZip();
+    for (let i = 0; i < markers.length - 1; i++) {
+        const start = markers[i], end = markers[i+1];
+        const b = audioCtx.createBuffer(1, end - start, audioBuffer.sampleRate);
+        b.copyToChannel(audioBuffer.getChannelData(0).subarray(start, end), 0);
+        zip.file(`slice_${i+1}.wav`, bufferToWav(b));
+    }
+    const blob = await zip.generateAsync({type:"blob"});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = "all_chops.zip";
+    a.click();
+}
+
+function bufferToWav(abuffer) {
+    let len = abuffer.length * 2 + 44, buf = new ArrayBuffer(len), view = new DataView(buf), pos = 0;
+    const s32 = d => { view.setUint32(pos, d, true); pos += 4; };
+    const s16 = d => { view.setUint16(pos, d, true); pos += 2; };
+    s32(0x46464952); s32(len - 8); s32(0x45564157); s32(0x20746d66); s32(16); s16(1); s16(1);
+    s32(abuffer.sampleRate); s32(abuffer.sampleRate * 2); s16(2); s16(16); s32(0x61746164); s32(len - pos - 4);
+    const d = abuffer.getChannelData(0);
+    for (let i = 0; i < d.length; i++) {
+        let s = Math.max(-1, Math.min(1, d[i]));
+        view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7FFF, true); pos += 2;
+    }
+    return new Blob([buf], {type: "audio/wav"});
+}
+</script>
+</body>
+</html>
